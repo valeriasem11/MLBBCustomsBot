@@ -26,6 +26,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -2778,6 +2779,10 @@ async def scheduler_loop():
                     sched["chat_id"], text_msg,
                     reply_markup=register_button(custom_id), parse_mode="HTML"
                 )
+            except (TelegramForbiddenError, TelegramBadRequest) as e:
+                # Беседа недоступна навсегда — само расписание убирать не будем
+                # (вдруг бота вернут обратно), просто пропускаем эту попытку
+                print(f"[scheduler_loop] Расписание {sched['id']}: беседа недоступна ({e}).")
             except Exception as e:
                 print(f"[scheduler_loop] Ошибка при обработке расписания {sched['id']}: {e}")
 
@@ -2829,8 +2834,13 @@ async def scheduler_loop():
 
                     await bot.send_message(custom["chat_id"], text, parse_mode="HTML")
                     finish_custom(custom["id"])
+            except (TelegramForbiddenError, TelegramBadRequest) as e:
+                # Беседа недоступна навсегда (бота удалили, чат удалён и т.п.) —
+                # смысла повторять попытки каждые 30 секунд нет, отменяем кастомку
+                print(f"[scheduler_loop] Кастомка {custom['id']}: беседа недоступна ({e}), отменяю кастомку.")
+                cancel_custom_db(custom["id"])
             except Exception as e:
-                # Не даём одной ошибке (например, недоступной беседе или сбое сети)
+                # Не даём одной ошибке (например, временный сбой сети)
                 # остановить проверку остальных кастомок и все будущие напоминания
                 print(f"[scheduler_loop] Ошибка при обработке кастомки {custom['id']}: {e}")
 
