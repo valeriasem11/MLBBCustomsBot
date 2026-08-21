@@ -20,6 +20,7 @@ Telegram-бот для организации кастомок в Mobile Legends
 import asyncio
 import os
 import random
+import re
 import sqlite3
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -265,6 +266,14 @@ PREDICT_COMMENTS = [
 
 def parse_hero_class(text: str):
     return HERO_CLASS_ALIASES.get(text.strip().lower())
+
+
+GAME_ID_PATTERN = re.compile(r"^\d{5,12}\(\d{3,6}\)$")
+
+
+def is_valid_game_id(text: str) -> bool:
+    """Проверяет формат игрового ID: 123456789(1234) — цифры, потом зона в скобках."""
+    return bool(GAME_ID_PATTERN.match(text.strip()))
 
 
 def get_rate_comment(percent: int) -> str:
@@ -1539,7 +1548,17 @@ async def reg_nickname(message: Message, state: FSMContext):
 
 @router.message(Registration.game_id)
 async def reg_game_id(message: Message, state: FSMContext):
-    await state.update_data(game_id=message.text.strip())
+    game_id = message.text.strip()
+    if not is_valid_game_id(game_id):
+        await message.reply(
+            "Это не похоже на игровой ID 🙈\n"
+            "Введите в формате: <code>123456789(1234)</code> — цифры ID, "
+            "затем номер зоны в скобках.",
+            parse_mode="HTML"
+        )
+        return
+
+    await state.update_data(game_id=game_id)
     await message.reply("Выбери первую роль:", reply_markup=roles_keyboard())
     await state.set_state(Registration.role1)
 
@@ -1645,7 +1664,17 @@ async def cb_edit_game_id(callback: CallbackQuery, state: FSMContext):
 
 @router.message(EditProfile.game_id)
 async def edit_game_id_save(message: Message, state: FSMContext):
-    update_user_field(message.from_user.id, "game_id", message.text.strip())
+    game_id = message.text.strip()
+    if not is_valid_game_id(game_id):
+        await message.reply(
+            "Это не похоже на игровой ID 🙈\n"
+            "Введите в формате: <code>123456789(1234)</code> — цифры ID, "
+            "затем номер зоны в скобках.",
+            parse_mode="HTML"
+        )
+        return
+
+    update_user_field(message.from_user.id, "game_id", game_id)
     user = get_user(message.from_user.id)
     await message.reply(
         f"ID обновлён ✅\n\n{profile_text(user)}",
