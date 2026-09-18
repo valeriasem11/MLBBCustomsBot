@@ -445,6 +445,7 @@ ADMIN_COMMANDS = PLAYER_COMMANDS + [
     BotCommand(command="renameteam", description="Переименовать команду"),
     BotCommand(command="setresult", description="Указать победителя и MVP"),
     BotCommand(command="cancelcustom", description="Отменить кастомку"),
+    BotCommand(command="editnote", description="Изменить заметку в посте кастомки"),
     BotCommand(command="addschedule", description="Добавить регулярное расписание"),
     BotCommand(command="listschedules", description="Показать регулярное расписание"),
     BotCommand(command="removeschedule", description="Убрать расписание"),
@@ -557,7 +558,8 @@ def init_db():
             second_reminder_sent INTEGER DEFAULT 0,
             list_message_id INTEGER,
             winner_team INTEGER,
-            mvp_user_id INTEGER
+            mvp_user_id INTEGER,
+            note TEXT
         )
     """)
     # Миграции для баз, созданных до этих изменений
@@ -565,6 +567,7 @@ def init_db():
         "ALTER TABLE customs ADD COLUMN second_reminder_sent INTEGER DEFAULT 0",
         "ALTER TABLE customs ADD COLUMN winner_team INTEGER",
         "ALTER TABLE customs ADD COLUMN mvp_user_id INTEGER",
+        "ALTER TABLE customs ADD COLUMN note TEXT",
     ]:
         try:
             cur.execute(column_sql)
@@ -709,16 +712,23 @@ def get_active_custom(chat_id: int):
     return row
 
 
-def create_custom(chat_id: int, event_time: datetime) -> int:
+def create_custom(chat_id: int, event_time: datetime, note: str = None) -> int:
     conn = db()
     cur = conn.execute(
-        "INSERT INTO customs (chat_id, event_time, status) VALUES (?, ?, 'active')",
-        (chat_id, event_time.isoformat())
+        "INSERT INTO customs (chat_id, event_time, status, note) VALUES (?, ?, 'active', ?)",
+        (chat_id, event_time.isoformat(), note)
     )
     conn.commit()
     custom_id = cur.lastrowid
     conn.close()
     return custom_id
+
+
+def set_custom_note(custom_id: int, note: str):
+    conn = db()
+    conn.execute("UPDATE customs SET note = ? WHERE id = ?", (note, custom_id))
+    conn.commit()
+    conn.close()
 
 
 def register_to_custom(custom_id: int, user_id: int) -> bool:
@@ -1330,6 +1340,7 @@ class EditProfile(StatesGroup):
 
 class NewCustom(StatesGroup):
     waiting_time = State()
+    waiting_note = State()
 
 
 class EditCustomTime(StatesGroup):
@@ -1962,13 +1973,32 @@ async def newcustom_time(message: Message, state: FSMContext):
         )
         return
 
-    custom_id = create_custom(message.chat.id, event_time)
+    await state.update_data(event_time=event_time.isoformat())
+    await state.set_state(NewCustom.waiting_note)
+    await message.reply(
+        "Хочешь добавить заметку к посту? Например, про награды или что-то важное.\n\n"
+        "Напиши текст заметки, или отправь «-», если заметка не нужна."
+    )
+
+
+@router.message(NewCustom.waiting_note)
+async def newcustom_note(message: Message, state: FSMContext):
+    data = await state.get_data()
+    event_time = datetime.fromisoformat(data["event_time"])
+    text = message.text.strip()
+    note = None if text == "-" else text
+
+    custom_id = create_custom(message.chat.id, event_time, note=note)
     await state.clear()
 
     text_msg = (
         f"🎮 <b>Открыта регистрация на кастомку!</b>\n\n"
-        f"🕒 Начало: {event_time.strftime('%d.%m.%Y %H:%M')} по МСК\n\n"
-        f"Нажми на кнопку ниже, чтобы записаться.\n"
+        f"🕒 Начало: {event_time.strftime('%d.%m.%Y %H:%M')} по МСК\n"
+    )
+    if note:
+        text_msg += f"\n📝 {note}\n"
+    text_msg += (
+        f"\nНажми на кнопку ниже, чтобы записаться.\n"
         f"Если у тебя ещё нет профиля — сначала напиши боту в личные сообщения /start"
     )
     await message.reply(text_msg, reply_markup=register_button(custom_id), parse_mode="HTML")
@@ -2101,12 +2131,14 @@ async def cmd_active(message: Message):
 
     event_time = parse_stored_time(custom["event_time"])
     players = get_registrations(custom["id"])
-    await message.reply(
+    text = (
         f"🎮 Активная кастомка\n\n"
         f"🕒 Начало: {event_time.strftime('%d.%m.%Y %H:%M')} по МСК\n"
-        f"👥 Зарегистрировано: {len(players)}",
-        reply_markup=register_button(custom["id"])
+        f"👥 Зарегистрировано: {len(players)}"
     )
+    if custom["note"]:
+        text += f"\n\n📝 {custom['note']}"
+    await message.reply(text, reply_markup=register_button(custom["id"]))
 
 
 @router.message(Command("cancelcustom"))
@@ -2122,6 +2154,35 @@ async def cmd_cancel_custom(message: Message):
 
     cancel_custom_db(custom["id"])
     await message.reply("Кастомка отменена ❌")
+
+
+@router.message(Command("editnote"))
+async def cmd_edit_note(message: Message):
+    if not await is_admin(message.from_user.id, message.chat.id):
+        await message.reply("Эта команда только для админов.")
+        return
+
+    custom = get_active_custom(message.chat.id)
+    if not custom:
+        await message.reply("Активной кастомки в этой беседе сейчас нет.")
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.reply(
+            "Использование: /editnote текст заметки\n"
+            "Чтобы убрать заметку: /editnote -"
+        )
+        return
+
+    text = parts[1].strip()
+    note = None if text == "-" else text
+    set_custom_note(custom["id"], note)
+
+    if note:
+        await message.reply(f"Заметка обновлена ✅\n\n📝 {note}")
+    else:
+        await message.reply("Заметка убрана ✅")
 
 
 @router.message(Command("list"))
