@@ -640,7 +640,8 @@ def init_db():
 ROLE_RENAME_MAP = {
     "Exp": "Боец",
     "Jungle": "Лес",
-    "Mid": "Мид",
+    "Mid": "Маг",
+    "Мид": "Маг",
     "Gold (Marksman)": "Стрелок",
     "Roam": "Роум",
 }
@@ -1150,173 +1151,118 @@ def get_teams_grouped(custom_id: int):
     return teams, substitutes
 
 
+def rank_strength(player):
+    return RANKS.index(player["rank"]) if player["rank"] in RANKS else 0
+
+
+def role_cost(player, role):
+    if player["role1"] == role:
+        return 0
+    if player["role2"] == role:
+        return 1
+    if "Генералист" in (player["role1"], player["role2"]):
+        return 2
+    return 3
+
+
+def balanced_lineups(players, num_teams):
+    """Глобальное назначение ролей, затем балансировка перестановками."""
+    roles = [r for r in ROLES if r != "Генералист"]
+    slots = roles * num_teams
+    # Максимальное паросочетание: сначала только подходящие роли.
+    pool = sorted(players, key=lambda p: p["registered_at"] or "")
+    owner = {}
+    def match(i, seen):
+        candidates = sorted(range(len(pool)), key=lambda j: role_cost(pool[j], slots[i]))
+        for j in candidates:
+            if j in seen or role_cost(pool[j], slots[i]) == 3:
+                continue
+            seen.add(j)
+            if j not in owner or match(owner[j], seen):
+                owner[j] = i
+                return True
+        return False
+    for i in range(len(slots)):
+        match(i, set())
+    assigned = {i: pool[j] for j, i in owner.items()}
+    spare = iter(p for j, p in enumerate(pool) if j not in owner)
+    for i in range(len(slots)):
+        if i not in assigned:
+            assigned[i] = next(spare)
+    initial = [assigned[i] for i in range(len(slots))]
+    def score(lineup):
+        costs = [role_cost(p, r) for p, r in zip(lineup, slots)]
+        strengths = [sum(rank_strength(p) for p in lineup[i:i+5]) for i in range(0, len(slots), 5)]
+        return (costs.count(3), max(strengths)-min(strengths),
+                sum((v*num_teams-sum(strengths))**2 for v in strengths),
+                costs.count(2), costs.count(1))
+    best = initial[:]
+    best_score = score(best)
+    # Несколько стартов; перестановки одной роли сохраняют пригодность игроков.
+    for attempt in range(12):
+        lineup = initial[:]
+        if attempt:
+            for k in range(5):
+                group = lineup[k::5]
+                random.shuffle(group)
+                lineup[k::5] = group
+        current = score(lineup)
+        for _ in range(30):
+            improved = False
+            pairs = [(i,j) for i in range(len(slots)) for j in range(i+1,len(slots))]
+            random.shuffle(pairs)
+            for i,j in pairs:
+                lineup[i], lineup[j] = lineup[j], lineup[i]
+                candidate = score(lineup)
+                if candidate < current:
+                    current = candidate
+                    improved = True
+                else:
+                    lineup[i], lineup[j] = lineup[j], lineup[i]
+            if not improved:
+                break
+        if current < best_score or (current == best_score and random.choice([True, False])):
+            best, best_score = lineup[:], current
+    return [(i//5+1, slots[i] if role_cost(p, slots[i]) < 3 else p["role1"], p)
+            for i,p in enumerate(best)]
+
+
 def make_teams(custom_id: int, num_teams: int = None) -> int:
-    """
-    Формирует команды строго по 5 человек, стараясь закрыть все 5 базовых
-    ролей (Боец/Лес/Маг/Стрелок/Роум) без повторов внутри одной команды.
-
-    Для каждой роли сначала ищется игрок, у которого это основная роль,
-    если такого нет — берётся тот, у кого это вторая роль, если и такого
-    нет — берётся "Генералист" (он может закрыть любую роль). Роли,
-    на которые меньше всего кандидатов, закрываются в первую очередь,
-    чтобы редкие роли (например Роум) не "съедались" более популярными
-    комбинациями раньше времени.
-
-    Игроки, которые не поместились ни в одну команду, остаются
-    запасными (team_number = NULL) — не набиваются насильно в команды.
-
-    Возвращает итоговое число сформированных команд.
-    """
     players = [dict(p) for p in get_registrations(custom_id)]
-    total = len(players)
-
     if num_teams is None:
-        num_teams = total // 5  # только полные команды по 5, остальное — в запас
-
+        num_teams = len(players) // 5
+    if not 1 <= num_teams <= len(players) // 5:
+        return 0
+    lineups = balanced_lineups(players, num_teams)
     clear_teams(custom_id)
     clear_team_names(custom_id)
-
-    if num_teams == 0:
-        return 0
-
-    core_roles = [r for r in ROLES if r != "Генералист"]
-
-    def rank_strength(p):
-        return RANKS.index(p["rank"]) if p["rank"] in RANKS else -1
-
-    pool = players[:]
-    random.shuffle(pool)  # чтобы при равных условиях состав был случайным, а не всегда одним и тем же
-
-    teams = []
-
-    for _ in range(num_teams):
-        used_ids = {p["user_id"] for t in teams for p in t.values()}
-        available = [p for p in pool if p["user_id"] not in used_ids]
-        unfilled_roles = list(core_roles)
-        assigned = {}
-
-        # --- Фаза 1: закрываем роли только "профильными" игроками ---
-        # (у кого эта роль реально указана как основная или вторая).
-        # Генералисты в этой фазе не участвуют — их приберегаем на потом.
-        while unfilled_roles:
-            candidates_by_role = {}
-            for role in unfilled_roles:
-                cands = [p for p in available if p["role1"] == role or p["role2"] == role]
-                if cands:
-                    candidates_by_role[role] = cands
-
-            if not candidates_by_role:
-                break  # среди доступных специалистов больше нет ни на одну оставшуюся роль
-
-            # закрываем сначала самую дефицитную роль (с наименьшим числом кандидатов)
-            scarcest_role = min(candidates_by_role, key=lambda r: len(candidates_by_role[r]))
-            candidates = candidates_by_role[scarcest_role]
-
-            # приоритет: совпадение по основной роли > по второй, среди равных — выше ранг
-            def priority(p, role=scarcest_role):
-                tier = 0 if p["role1"] == role else 1
-                return (tier, -rank_strength(p))
-
-            candidates.sort(key=priority)
-            chosen = candidates[0]
-
-            assigned[scarcest_role] = chosen
-            available.remove(chosen)
-            unfilled_roles.remove(scarcest_role)
-
-        # --- Фаза 2: оставшиеся пустые роли закрываем Генералистами ---
-        if unfilled_roles:
-            generalists = [
-                p for p in available
-                if p["role1"] == "Генералист" or p["role2"] == "Генералист"
-            ]
-            generalists.sort(key=lambda p: -rank_strength(p))
-            for role in list(unfilled_roles):
-                if not generalists:
-                    break
-                chosen = generalists.pop(0)
-                assigned[role] = chosen
-                available.remove(chosen)
-                unfilled_roles.remove(role)
-
-        # Если по ролям всё равно набралось меньше 5 (роли совсем не хватило
-        # ни специалистов, ни генералистов) — добираем любыми оставшимися.
-        # разнообразия ролей среди зарегистрированных) — добираем команду
-        # до 5 лучшими из оставшихся, даже если роль при этом повторится.
-        # Полная команда с повтором роли лучше, чем недоукомплектованная.
-        if available:
-            available.sort(key=lambda p: -rank_strength(p))
-        while len(assigned) < 5 and available:
-            filler = available.pop(0)
-            key = filler["role1"]
-            n = 2
-            while key in assigned:
-                key = f"{filler['role1']} ({n})"
-                n += 1
-            assigned[key] = filler
-
-        teams.append(assigned)  # словарь {роль: игрок} для этой команды
-
-    for team_number, role_map in enumerate(teams, start=1):
-        for role, p in role_map.items():
-            # если роль получилась с пометкой "(2)" и т.п. — сохраняем без неё
-            clean_role = role.split(" (")[0]
-            set_team_number(custom_id, p["user_id"], team_number, team_role=clean_role)
-
+    for team, role, player in lineups:
+        set_team_number(custom_id, player["user_id"], team, team_role=role)
     assign_random_team_names(custom_id, num_teams)
-
     return num_teams
 
 
 def fill_vacancies(custom_id: int):
-    """
-    Лист ожидания: если в уже сформированных командах не хватает какой-то
-    роли (например, кто-то отменил регистрацию или его удалили), пробуем
-    закрыть её тем, кто дольше всех ждёт в запасных с такой же ролью
-    (основной или второй). Генералисты тоже подходят, но только если нет
-    точного совпадения по роли. Если подходящего кандидата нет вообще —
-    место остаётся пустым, никого "не своей" роли туда не ставим.
-
-    Возвращает список (игрок, номер_команды, роль) по каждому, кого
-    получилось так подключить — используется, чтобы объявить об этом в беседе.
-    """
     teams, substitutes = get_teams_grouped(custom_id)
-    if not teams:
-        return []
-
-    def registered_key(p):
-        return p["registered_at"] or ""  # раньше зарегистрированные — раньше в очереди
-
-    core_roles = [r for r in ROLES if r != "Генералист"]
+    roles = [r for r in ROLES if r != "Генералист"]
     promoted = []
-    remaining_substitutes = list(substitutes)
-
-    for team_number in sorted(teams.keys()):
-        filled_roles = {p["team_role"] for p in teams[team_number]}
-        missing_roles = [r for r in core_roles if r not in filled_roles]
-
-        for role in missing_roles:
-            exact = sorted(
-                [p for p in remaining_substitutes if p["role1"] == role or p["role2"] == role],
-                key=registered_key
-            )
-            if exact:
-                chosen = exact[0]
-            else:
-                generalists = sorted(
-                    [p for p in remaining_substitutes
-                     if p["role1"] == "Генералист" or p["role2"] == "Генералист"],
-                    key=registered_key
-                )
-                chosen = generalists[0] if generalists else None
-
-            if chosen is None:
-                continue  # некем закрыть — место остаётся вакантным
-
-            set_team_number(custom_id, chosen["user_id"], team_number, team_role=role)
-            remaining_substitutes.remove(chosen)
-            promoted.append((chosen, team_number, role))
-
+    remaining = list(substitutes)
+    for team in sorted(set(teams) | set(get_team_names(custom_id))):
+        members = teams.get(team, [])
+        missing = [r for r in roles if r not in {p["team_role"] for p in members}]
+        for _ in range(max(0, 5-len(members))):
+            if not remaining:
+                break
+            options = [(role_cost(p,r), p["registered_at"] or "", p, r)
+                       for p in remaining for r in missing]
+            if not options:
+                break
+            cost, _, chosen, role = min(options, key=lambda x: (x[0] == 3, x[0] == 2, x[1], x[0]))
+            actual_role = role if cost < 3 else chosen["role1"]
+            set_team_number(custom_id, chosen["user_id"], team, team_role=actual_role)
+            remaining.remove(chosen)
+            missing.remove(role)
+            promoted.append((chosen, team, actual_role))
     return promoted
 
 
@@ -2286,7 +2232,10 @@ async def cmd_maketeams(message: Message):
     # Можно явно указать число команд: /maketeams 3
     parts = message.text.split()
     num_teams = None
-    if len(parts) > 1 and parts[1].isdigit():
+    if len(parts) > 1:
+        if not parts[1].isdigit() or int(parts[1]) < 1:
+            await message.reply("Укажи положительное число команд, например /maketeams 2.")
+            return
         num_teams = int(parts[1])
         if num_teams * 5 > len(players):
             await message.reply(
