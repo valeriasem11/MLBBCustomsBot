@@ -23,10 +23,15 @@ import random
 import re
 import sqlite3
 from datetime import datetime, timedelta
+from html import escape
+from typing import ClassVar
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest
+from aiogram.exceptions import (
+    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNotFound,
+)
+from aiogram.methods import TelegramMethod
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -40,6 +45,7 @@ from aiogram.types import (
     CallbackQuery,
     ChatMemberUpdated,
     InlineKeyboardButton,
+    ReplyParameters,
     InlineKeyboardMarkup,
     Message,
 )
@@ -531,6 +537,7 @@ def db():
 
 
 def init_db():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     conn = db()
     cur = conn.cursor()
     cur.execute("""
@@ -1014,17 +1021,18 @@ def get_player_stats(chat_id: int, user_id: int):
         SELECT
             COUNT(*) AS games,
             SUM(CASE WHEN c.winner_team = r.team_number THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN c.winner_team <> r.team_number THEN 1 ELSE 0 END) AS losses,
             SUM(CASE WHEN c.mvp_user_id = r.user_id THEN 1 ELSE 0 END) AS mvps
         FROM registrations r
         JOIN customs c ON c.id = r.custom_id
-        WHERE c.chat_id = ? AND c.status = 'finished'
+        WHERE (? IS NULL OR c.chat_id = ?) AND c.status = 'finished'
           AND r.team_number IS NOT NULL AND r.user_id = ?
-    """, (chat_id, user_id)).fetchone()
+    """, (chat_id, chat_id, user_id)).fetchone()
     conn.close()
     games = row["games"] or 0
     wins = row["wins"] or 0
     mvps = row["mvps"] or 0
-    return {"games": games, "wins": wins, "mvps": mvps}
+    return {"games": games, "wins": wins, "losses": row["losses"] or 0, "mvps": mvps}
 
 
 def get_leaderboard(chat_id: int, limit: int = 10):
@@ -1308,8 +1316,8 @@ def roles_keyboard(exclude: str = None, exclude_generalist: bool = False) -> Inl
 
 def register_button(custom_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Зарегистрироваться", callback_data=f"reg:{custom_id}")],
-        [InlineKeyboardButton(text="❌ Отменить регистрацию", callback_data=f"unreg:{custom_id}")],
+        [InlineKeyboardButton(text="Записаться на кастомку", callback_data=f"reg:{custom_id}")],
+        [InlineKeyboardButton(text="Отменить запись", callback_data=f"unreg:{custom_id}")],
         [InlineKeyboardButton(text="🕒 Изменить время", callback_data=f"edittime:{custom_id}")],
     ])
 
@@ -1372,7 +1380,10 @@ def mvp_pick_keyboard(custom_id: int, team_number: int) -> InlineKeyboardMarkup:
 
 def teams_actions_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔀 Обменять игроков", callback_data="teams:pick1")]
+        [
+            InlineKeyboardButton(text="⇄ Поменять местами", callback_data="teams:pick1"),
+            InlineKeyboardButton(text="✎ Переименовать", callback_data="teams:rename"),
+        ]
     ])
 
 
@@ -1424,15 +1435,15 @@ def render_teams_text(custom_id: int) -> str:
     lines = ["🧩 <b>Команды</b>"]
     for team_number in sorted(teams.keys()):
         team_name = get_team_display_name(custom_id, team_number)
-        lines.append(f"\n<b>🏷 {team_name}</b>")
+        lines.append(f"\n<b>🏷 {esc(team_name)}</b>")
         for p in teams[team_number]:
             role_shown = p["team_role"] or p["role1"]
-            lines.append(f"• {p['nickname']} — {role_shown} — {p['rank']}")
+            lines.append(f"• {esc(p['nickname'])} — {role_shown} — {p['rank']}")
 
     if substitutes:
         lines.append("\n<b>🕐 Лист ожидания</b>")
         for p in substitutes:
-            lines.append(f"• {p['nickname']} — {p['role1']}/{p['role2']} — {p['rank']}")
+            lines.append(f"• {esc(p['nickname'])} — {p['role1']}/{p['role2']} — {p['rank']}")
 
     return "\n".join(lines)
 
@@ -1440,7 +1451,7 @@ def render_teams_text(custom_id: int) -> str:
 def profile_text(user_row) -> str:
     return (
         f"<blockquote>"
-        f"Никнейм: {user_row['nickname']}\n\n"
+        f"Никнейм: {esc(user_row['nickname'])}\n\n"
         f"ID: <code>{user_row['game_id']}</code>\n\n"
         f"🏆 <b>Максимальный ранг</b>\n"
         f"{user_row['rank']}\n\n"
@@ -1454,7 +1465,161 @@ def profile_text(user_row) -> str:
 def mention(user_row) -> str:
     """HTML-ссылка с упоминанием игрока по его никнейму из профиля."""
     name = user_row["nickname"] or "Игрок"
-    return f'<a href="tg://user?id={user_row["user_id"]}">{name}</a>'
+    return f'<a href="tg://user?id={user_row["user_id"]}">{esc(name)}</a>'
+
+
+# Rich Messages доступны через Bot API 10.1. Эти модели позволяют
+# использовать его с версией aiogram, установленной у бота.
+class SendArticle(TelegramMethod[Message]):
+    __api_method__: ClassVar[str] = "sendRichMessage"
+    __returning__: ClassVar[type] = Message
+
+    chat_id: int
+    message_thread_id: int | None = None
+    reply_parameters: ReplyParameters | None = None
+    rich_message: dict
+
+
+class EditArticle(TelegramMethod[Message]):
+    __api_method__: ClassVar[str] = "editMessageText"
+    __returning__: ClassVar[type] = Message
+
+    chat_id: int
+    message_id: int
+    rich_message: dict
+
+
+def esc(value) -> str:
+    return escape(str(value)) if value is not None else ""
+
+
+def article_table(rows, headers=()) -> str:
+    def row(values, tag):
+        return "<tr>" + "".join(f"<{tag}>{esc(value)}</{tag}>" for value in values) + "</tr>"
+
+    heading = row(headers, "th") if headers else ""
+    return "<table>" + heading + "".join(row(values, "td") for values in rows) + "</table>"
+
+
+def article_cover(variable: str) -> str:
+    url = os.environ.get(variable, "").strip()
+    return f'<img src="{esc(url)}"/>' if url.startswith("https://") else ""
+
+
+def article_keyboard(article, keyboard):
+    if keyboard is None:
+        return article
+    rows = []
+    for row in keyboard.inline_keyboard:
+        buttons = []
+        for button in row:
+            style = "success" if button.callback_data.startswith("reg:") else "primary"
+            buttons.append(
+                f'<tg-button type="callback_data" style="{style}" data="{esc(button.callback_data)}">'
+                f'{esc(button.text)}</tg-button>'
+            )
+        rows.append("<tg-button-row>" + "".join(buttons) + "</tg-button-row>")
+    return article + "".join(rows)
+
+
+async def send_article(chat_id, article, fallback, keyboard=None, *, source=None):
+    options = {"chat_id": chat_id}
+    if source is not None:
+        options["reply_parameters"] = ReplyParameters(message_id=source.message_id, allow_sending_without_reply=True)
+        if source.is_topic_message:
+            options["message_thread_id"] = source.message_thread_id
+    try:
+        return await bot(SendArticle(rich_message={"html": article_keyboard(article, keyboard)}, **options))
+    except (TelegramBadRequest, TelegramNotFound):
+        if source is not None:
+            return await source.reply(fallback, parse_mode="HTML", reply_markup=keyboard)
+        return await bot.send_message(chat_id, fallback, parse_mode="HTML", reply_markup=keyboard)
+
+
+async def edit_article(message, article, fallback, keyboard=None):
+    try:
+        await bot(EditArticle(
+            chat_id=message.chat.id, message_id=message.message_id,
+            rich_message={"html": article_keyboard(article, keyboard)},
+        ))
+    except TelegramBadRequest as error:
+        if "message is not modified" not in str(error).lower():
+            await message.edit_text(fallback, parse_mode="HTML", reply_markup=keyboard)
+
+
+async def show_profile(message, user):
+    private = message.chat.type == "private"
+    stats = get_player_stats(None if private else message.chat.id, user["user_id"])
+    decided = stats["wins"] + stats["losses"]
+    winrate = f"{100 * stats['wins'] / decided:.1f}%".replace(".", ",") if decided else "—"
+    fields = [
+        ("Игровой ник", user["nickname"]), ("Игровой ID", user["game_id"]),
+        ("Ранг", user["rank"]), ("Основная роль", user["role1"]),
+        ("Дополнительная роль", user["role2"]),
+    ]
+    numbers = [
+        ("Кастомок сыграно", stats["games"]),
+        ("Победы / поражения", f"{stats['wins']} / {stats['losses']}"),
+        ("Винрейт", winrate), ("MVP", stats["mvps"]),
+    ]
+    scope = "По всем беседам" if private else "В этой беседе"
+    article = (
+        "<h1>👤 Профиль игрока</h1>"
+        + article_cover("PROFILE_COVER_URL")
+        + article_table(fields)
+        + f"<h2>Игровая статистика</h2><p>{scope}</p>"
+        + article_table(numbers)
+    )
+    fallback = "👤 <b>Профиль игрока</b>\n\n" + profile_text(user)
+    fallback += f"\n\n<b>Игровая статистика</b> · {scope}\n"
+    fallback += "\n".join(f"{label} — {esc(value)}" for label, value in numbers)
+    await send_article(message.chat.id, article, fallback, edit_profile_button(), source=message)
+
+
+def custom_card(custom_id, event_time, note=None, *, scheduled=False):
+    players = get_registrations(custom_id)
+    title = "⚔️ Набор на кастомку"
+    roles = [role for role in ROLES if role != "Генералист"]
+    role_counts = [(role, sum(p["role1"] == role for p in players)) for role in roles]
+    rows = [
+        ("Дата", event_time.strftime("%d.%m.%Y")),
+        ("Время", event_time.strftime("%H:%M МСК")),
+        ("Формат", "5 × 5"),
+        ("Записалось", len(players)),
+    ]
+    article = (
+        f"<h1>{title}</h1>"
+        + article_cover("CUSTOM_COVER_URL")
+        + ("<p>По расписанию</p>" if scheduled else "")
+        + article_table(rows)
+        + "<h2>Основные роли участников</h2>"
+        + article_table(role_counts, ("Роль", "Игроков"))
+    )
+    fallback = f"<b>{title}</b>\n\n" + "\n".join(f"{label} — {value}" for label, value in rows)
+    if note:
+        article += f"<p>📝 {esc(note)}</p>"
+        fallback += f"\n\n📝 {esc(note)}"
+    help_text = "Для записи создай профиль через /start в личных сообщениях бота."
+    return article + f"<footer>{help_text}</footer>", fallback + f"\n\n{help_text}"
+
+
+def teams_article(custom, *, status=None):
+    teams, substitutes = get_teams_grouped(custom["id"])
+    if not teams:
+        return None
+    date = parse_stored_time(custom["event_time"]).strftime("%d.%m.%Y · %H:%M МСК")
+    blocks = [f"<h1>⚔️ Составы команд</h1><p>{date}</p>"]
+    if status:
+        blocks.append(f"<p>{esc(status)}</p>")
+    for team_number, players in sorted(teams.items()):
+        name = get_team_display_name(custom["id"], team_number)
+        blocks.append(f"<h2>🔹 {esc(name)}</h2>")
+        rows = [(p["team_role"] or p["role1"], p["nickname"], p["rank"]) for p in players]
+        blocks.append(article_table(rows, ("Роль", "Игрок", "Ранг")))
+    if substitutes:
+        rows = [(p["nickname"], p["role1"], p["role2"]) for p in substitutes]
+        blocks.append("<h2>Запасные игроки</h2>" + article_table(rows, ("Игрок", "Роль", "Доп. роль")))
+    return "".join(blocks)
 
 
 # ------------------------------ Регистрация профиля /start ------------------------------
@@ -1463,11 +1628,7 @@ def mention(user_row) -> str:
 async def cmd_start(message: Message, state: FSMContext):
     user = get_user(message.from_user.id)
     if user:
-        await message.reply(
-            f"Привет! Твой профиль уже создан:\n\n{profile_text(user)}",
-            reply_markup=edit_profile_button(),
-            parse_mode="HTML"
-        )
+        await show_profile(message, user)
         return
 
     await message.reply(
@@ -1487,11 +1648,7 @@ async def cmd_profile(message: Message, state: FSMContext):
         await state.set_state(Registration.nickname)
         return
 
-    await message.reply(
-        f"👤 <b>ПРОФИЛЬ ИГРОКА</b>\n\n{profile_text(user)}",
-        reply_markup=edit_profile_button(),
-        parse_mode="HTML"
-    )
+    await show_profile(message, user)
 
 
 @router.message(Registration.nickname)
@@ -1861,7 +2018,7 @@ async def cmd_my_chats(message: Message):
         last_seen = parse_stored_time(c["last_seen"]).strftime("%d.%m.%Y %H:%M")
         status_icon = "✅" if c["status"] in ("member", "administrator", "creator") else "❌"
         lines.append(
-            f"{status_icon} {c['title']}\n"
+            f"{status_icon} {esc(c['title'])}\n"
             f"    ID: <code>{c['chat_id']}</code> · статус: {c['status']} · обновлено: {last_seen}"
         )
     await message.reply("\n".join(lines), parse_mode="HTML")
@@ -1934,20 +2091,28 @@ async def newcustom_note(message: Message, state: FSMContext):
     text = message.text.strip()
     note = None if text == "-" else text
 
-    custom_id = create_custom(message.chat.id, event_time, note=note)
-    await state.clear()
+    if not await is_admin(message.from_user.id, message.chat.id):
+        await state.clear()
+        await message.reply("Эта команда только для админов.")
+        return
+    if get_active_custom(message.chat.id):
+        await state.clear()
+        await message.reply("В этой беседе уже есть активная кастомка.")
+        return
+    if event_time <= now_msk():
+        await state.set_state(NewCustom.waiting_time)
+        await message.reply("Укажи новое время начала. Выбранное время уже прошло.")
+        return
 
-    text_msg = (
-        f"🎮 <b>Открыта регистрация на кастомку!</b>\n\n"
-        f"🕒 Начало: {event_time.strftime('%d.%m.%Y %H:%M')} по МСК\n"
-    )
-    if note:
-        text_msg += f"\n📝 {note}\n"
-    text_msg += (
-        f"\nНажми на кнопку ниже, чтобы записаться.\n"
-        f"Если у тебя ещё нет профиля — сначала напиши боту в личные сообщения /start"
-    )
-    await message.reply(text_msg, reply_markup=register_button(custom_id), parse_mode="HTML")
+    custom_id = create_custom(message.chat.id, event_time, note=note)
+    try:
+        article, fallback = custom_card(custom_id, event_time, note)
+        await send_article(message.chat.id, article, fallback, register_button(custom_id), source=message)
+    except Exception:
+        cancel_custom_db(custom_id)
+        await message.reply("Не удалось опубликовать набор. Отправь заметку ещё раз.")
+        raise
+    await state.clear()
 
 
 @router.callback_query(F.data.startswith("edittime:"))
@@ -1993,7 +2158,12 @@ async def edit_custom_time_save(message: Message, state: FSMContext):
         f"Новое начало: {event_time.strftime('%d.%m.%Y %H:%M')} по МСК\n\n"
         f"Уже зарегистрированные остаются в списке — регистрация всё ещё открыта."
     )
-    await message.reply(text_msg, reply_markup=register_button(custom_id))
+    custom = get_custom_by_id(custom_id)
+    article, fallback = custom_card(custom_id, event_time, custom["note"])
+    await send_article(
+        message.chat.id, "<p>🕒 Время кастомки изменено</p>" + article,
+        text_msg + "\n\n" + fallback, register_button(custom_id), source=message,
+    )
 
 
 # ------------------------------ Регулярное расписание (только админы) ------------------------------
@@ -2076,15 +2246,10 @@ async def cmd_active(message: Message):
         return
 
     event_time = parse_stored_time(custom["event_time"])
-    players = get_registrations(custom["id"])
-    text = (
-        f"🎮 Активная кастомка\n\n"
-        f"🕒 Начало: {event_time.strftime('%d.%m.%Y %H:%M')} по МСК\n"
-        f"👥 Зарегистрировано: {len(players)}"
+    article, fallback = custom_card(custom["id"], event_time, custom["note"])
+    await send_article(
+        message.chat.id, article, fallback, register_button(custom["id"]), source=message,
     )
-    if custom["note"]:
-        text += f"\n\n📝 {custom['note']}"
-    await message.reply(text, reply_markup=register_button(custom["id"]))
 
 
 @router.message(Command("cancelcustom"))
@@ -2249,11 +2414,10 @@ async def cmd_maketeams(message: Message):
         await message.reply("Не получилось сформировать ни одной полной команды из 5 человек.")
         return
 
-    await message.reply(
-        f"Команды сформированы ({actual_teams}) 🎲\n\n" + render_teams_text(custom["id"]),
-        parse_mode="HTML",
-        reply_markup=teams_actions_keyboard()
-    )
+    status = f"Команды сформированы ({actual_teams})"
+    article = teams_article(custom, status=status)
+    fallback = status + "\n\n" + render_teams_text(custom["id"])
+    await send_article(message.chat.id, article, fallback, teams_actions_keyboard(), source=message)
 
 
 @router.message(Command("teams"))
@@ -2263,11 +2427,12 @@ async def cmd_teams(message: Message):
         await message.reply("Активной кастомки в этой беседе сейчас нет.")
         return
 
-    await message.reply(
-        render_teams_text(custom["id"]),
-        parse_mode="HTML",
-        reply_markup=teams_actions_keyboard()
-    )
+    article = teams_article(custom)
+    fallback = render_teams_text(custom["id"])
+    if article is None:
+        await message.reply(fallback)
+        return
+    await send_article(message.chat.id, article, fallback, teams_actions_keyboard(), source=message)
 
 
 @router.message(Command("renameteam"))
@@ -2306,7 +2471,33 @@ async def cmd_rename_team(message: Message):
         return
 
     set_team_name(custom["id"], team_number, new_name)
-    await message.reply(f"Готово ✅ Команда {team_number} теперь называется «{new_name}».")
+    status = f"Команда {team_number} теперь называется «{new_name}»"
+    await send_article(
+        message.chat.id, teams_article(custom, status=status),
+        esc(status) + "\n\n" + render_teams_text(custom["id"]),
+        teams_actions_keyboard(), source=message,
+    )
+
+
+@router.callback_query(F.data == "teams:rename")
+async def cb_teams_rename(callback: CallbackQuery):
+    chat_id = callback.message.chat.id
+    if not await is_admin(callback.from_user.id, chat_id):
+        await callback.answer("Переименовывать команды могут только админы.", show_alert=True)
+        return
+    custom = get_active_custom(chat_id)
+    if not custom:
+        await callback.answer("Активной кастомки сейчас нет.", show_alert=True)
+        return
+    teams, _ = get_teams_grouped(custom["id"])
+    if not teams:
+        await callback.answer("Команды ещё не сформированы.", show_alert=True)
+        return
+    names = "\n".join(f"{n} — {get_team_display_name(custom['id'], n)}" for n in sorted(teams))
+    await callback.answer()
+    await callback.message.reply(
+        "Отправь /renameteam НОМЕР Новое название.\n\n" + names
+    )
 
 
 @router.callback_query(F.data == "teams:pick1")
@@ -2362,11 +2553,9 @@ async def cb_teams_pick2sel(callback: CallbackQuery):
     _, _, uid1, uid2 = callback.data.split(":")
     swap_players_teams(custom["id"], int(uid1), int(uid2))
 
-    await callback.message.edit_text(
-        "Игроки поменяны местами ✅\n\n" + render_teams_text(custom["id"]),
-        parse_mode="HTML",
-        reply_markup=teams_actions_keyboard()
-    )
+    status = "Игроки поменяны местами ✅"
+    fallback = status + "\n\n" + render_teams_text(custom["id"])
+    await edit_article(callback.message, teams_article(custom, status=status), fallback, teams_actions_keyboard())
     await callback.answer()
 
 
@@ -2374,7 +2563,11 @@ async def cb_teams_pick2sel(callback: CallbackQuery):
 async def cb_teams_cancel(callback: CallbackQuery):
     custom = get_active_custom(callback.message.chat.id)
     text = render_teams_text(custom["id"]) if custom else "Активной кастомки сейчас нет."
-    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=teams_actions_keyboard())
+    article = teams_article(custom) if custom else None
+    if article:
+        await edit_article(callback.message, article, text, teams_actions_keyboard())
+    else:
+        await callback.message.edit_text(text, parse_mode="HTML")
     await callback.answer()
 
 
@@ -2389,16 +2582,39 @@ async def announce_promotions(chat_id: int, custom_id: int, promoted: list):
     for player, team_number, role in promoted:
         team_name = get_team_display_name(custom_id, team_number)
         lines.append(
-            f"🔁 {mention(player)} подключён(а) к «{team_name}» на роль {role} — место освободилось."
+            f"🔁 {mention(player)} подключён(а) к «{esc(team_name)}» на роль {role} — место освободилось."
         )
     await bot.send_message(chat_id, "\n".join(lines), parse_mode="HTML")
+
+
+async def refresh_custom_card(message, custom_id):
+    if not isinstance(message, Message):
+        return
+    custom = get_custom_by_id(custom_id)
+    if not custom or custom["status"] != "active":
+        return
+    try:
+        article, fallback = custom_card(
+            custom_id, parse_stored_time(custom["event_time"]), custom["note"],
+        )
+        await edit_article(message, article, fallback, register_button(custom_id))
+    except TelegramAPIError as error:
+        print(f"[custom_card] Кастомка {custom_id}: {error}")
 
 
 @router.callback_query(F.data.startswith("reg:"))
 async def cb_register(callback: CallbackQuery):
     custom_id = int(callback.data.split(":", 1)[1])
-    user = get_user(callback.from_user.id)
+    custom = get_custom_by_id(custom_id)
+    if (
+        not custom or custom["status"] != "active"
+        or custom["chat_id"] != callback.message.chat.id
+        or parse_stored_time(custom["event_time"]) <= now_msk()
+    ):
+        await callback.answer("Запись на эту кастомку закрыта.", show_alert=True)
+        return
 
+    user = get_user(callback.from_user.id)
     if not user:
         await callback.answer(
             "Сначала создай профиль — напиши боту в личные сообщения /start",
@@ -2410,6 +2626,7 @@ async def cb_register(callback: CallbackQuery):
     if added:
         await callback.answer("Ты зарегистрирован(а)✅", show_alert=True)
         promoted = fill_vacancies(custom_id)
+        await refresh_custom_card(callback.message, custom_id)
         await announce_promotions(callback.message.chat.id, custom_id, promoted)
     else:
         await callback.answer("Ты уже зарегистрирован(а)", show_alert=True)
@@ -2439,6 +2656,7 @@ async def cb_unregister(callback: CallbackQuery):
     unregister_from_custom(custom_id, callback.from_user.id)
     await callback.answer("Регистрация отменена ❌", show_alert=True)
     promoted = fill_vacancies(custom_id)
+    await refresh_custom_card(callback.message, custom_id)
     await announce_promotions(callback.message.chat.id, custom_id, promoted)
 
 
@@ -2529,11 +2747,11 @@ async def cb_result_mvp(callback: CallbackQuery):
     teams, _ = get_teams_grouped(custom_id)
     winner_team = custom["winner_team"]
     winner_team_name = get_team_display_name(custom_id, winner_team)
-    team_members = ", ".join(p["nickname"] for p in teams.get(winner_team, []))
+    team_members = ", ".join(esc(p["nickname"]) for p in teams.get(winner_team, []))
 
     result_text = (
         f"🏆 <b>Результаты кастомки</b>\n\n"
-        f"Победила <b>{winner_team_name}</b>: {team_members}\n\n"
+        f"Победила <b>{esc(winner_team_name)}</b>: {team_members}\n\n"
         f"⭐ MVP: {mention(mvp_user)}"
     )
     await callback.message.edit_text(result_text, parse_mode="HTML")
@@ -2554,7 +2772,7 @@ async def cmd_history(message: Message):
         mvp_name = mvp_user["nickname"] if mvp_user else "—"
         winner_team_name = get_team_display_name(r["id"], r["winner_team"])
         lines.append(
-            f"🕒 {event_time.strftime('%d.%m.%Y %H:%M')} — {winner_team_name} 🏆, MVP: {mvp_name}"
+            f"🕒 {event_time.strftime('%d.%m.%Y %H:%M')} — {esc(winner_team_name)} 🏆, MVP: {esc(mvp_name)}"
         )
     await message.reply("\n".join(lines), parse_mode="HTML")
 
@@ -2598,14 +2816,21 @@ async def cmd_leaderboard(message: Message):
         return
 
     medals = ["🥇", "🥈", "🥉"]
-    lines = ["🏆 <b>Рейтинг беседы</b>\n"]
+    lines = ["🏆 <b>Рейтинг игроков</b>\n"]
+    standings = []
     for i, r in enumerate(rows):
         prefix = medals[i] if i < 3 else f"{i + 1}."
         winrate = round(r["wins"] / r["games"] * 100) if r["games"] else 0
         lines.append(
-            f"{prefix} {r['nickname']} — {r['wins']} побед из {r['games']} ({winrate}%), MVP: {r['mvps']}"
+            f"{prefix} {esc(r['nickname'])} — {r['wins']} побед из {r['games']} ({winrate}%), MVP: {r['mvps']}"
         )
-    await message.reply("\n".join(lines), parse_mode="HTML")
+        standings.append((prefix, r["nickname"], r["games"], f"{winrate}%", r["mvps"]))
+    article = (
+        "<h1>🏆 Рейтинг игроков</h1><p>Статистика текущей беседы</p>"
+        + article_table(standings, ("#", "Игрок", "Игр", "WR", "MVP"))
+        + "<footer>WR — процент побед</footer>"
+    )
+    await send_article(message.chat.id, article, "\n".join(lines), source=message)
 
 
 # ------------------------------ Развлекательные команды ------------------------------
@@ -2613,7 +2838,7 @@ async def cmd_leaderboard(message: Message):
 def user_mention_html(user) -> str:
     """Упоминание по данным из самого сообщения Telegram (не требует профиля в боте)."""
     name = user.full_name or "Игрок"
-    return f'<a href="tg://user?id={user.id}">{name}</a>'
+    return f'<a href="tg://user?id={user.id}">{esc(name)}</a>'
 
 
 @router.message(Command("randomhero"))
@@ -2760,38 +2985,30 @@ async def scheduler_loop():
         # --- Регулярное расписание: сама открывает регистрацию заранее ---
         for sched in get_all_schedules():
             try:
-                if now.weekday() != sched["weekday"]:
+                sched_time = datetime.strptime(sched["time"], "%H:%M").time()
+                days_ahead = (sched["weekday"] - now.weekday()) % 7
+                start_dt = datetime.combine(now.date() + timedelta(days=days_ahead), sched_time, tzinfo=MOSCOW_TZ)
+                date_key = start_dt.date().isoformat()
+                if sched["last_triggered_date"] == date_key:
+                    continue
+                if not (start_dt - timedelta(hours=SCHEDULE_ANNOUNCE_BEFORE_HOURS) <= now < start_dt):
                     continue
 
-                sched_time = datetime.strptime(sched["time"], "%H:%M").time()
-                start_dt = datetime.combine(now.date(), sched_time, tzinfo=MOSCOW_TZ)
-                open_dt = start_dt - timedelta(hours=SCHEDULE_ANNOUNCE_BEFORE_HOURS)
-                today_str = now.date().isoformat()
+                chat_id = sched["chat_id"]
+                if get_active_custom(chat_id):
+                    mark_schedule_triggered(sched["id"], date_key)
+                    continue
 
-                if sched["last_triggered_date"] == today_str:
-                    continue  # сегодня уже обработано это расписание
-                if not (open_dt <= now < start_dt):
-                    continue  # ещё не время (или уже прошло) открывать регистрацию
-
-                mark_schedule_triggered(sched["id"], today_str)
-
-                if get_active_custom(sched["chat_id"]):
-                    continue  # уже есть активная кастомка — пропускаем в этот раз, как договорились
-
-                custom_id = create_custom(sched["chat_id"], start_dt)
-                text_msg = (
-                    f"🎮 <b>Открыта регистрация на кастомку!</b> (по расписанию)\n\n"
-                    f"🕒 Начало: {start_dt.strftime('%d.%m.%Y %H:%M')} по МСК\n\n"
-                    f"Нажми на кнопку ниже, чтобы записаться.\n"
-                    f"Если у тебя ещё нет профиля — сначала напиши боту в личные сообщения /start"
-                )
-                await bot.send_message(
-                    sched["chat_id"], text_msg,
-                    reply_markup=register_button(custom_id), parse_mode="HTML"
-                )
-            except (TelegramForbiddenError, TelegramBadRequest) as e:
-                # Беседа недоступна навсегда — само расписание убирать не будем
-                # (вдруг бота вернут обратно), просто пропускаем эту попытку
+                custom_id = create_custom(chat_id, start_dt)
+                try:
+                    article, fallback = custom_card(custom_id, start_dt, scheduled=True)
+                    await send_article(chat_id, article, fallback, register_button(custom_id))
+                except (Exception, asyncio.CancelledError):
+                    cancel_custom_db(custom_id)
+                    raise
+                mark_schedule_triggered(sched["id"], date_key)
+            except (TelegramForbiddenError, TelegramNotFound) as e:
+                mark_schedule_triggered(sched["id"], date_key)
                 print(f"[scheduler_loop] Расписание {sched['id']}: беседа недоступна ({e}).")
             except Exception as e:
                 print(f"[scheduler_loop] Ошибка при обработке расписания {sched['id']}: {e}")
@@ -2839,12 +3056,12 @@ async def scheduler_loop():
                     mentions = " ".join(mention(p) for p in ready_players) if ready_players else "(никто не подтвердил участие)"
                     text = f"🚨 Кастомка начинается прямо сейчас!\n\n{mentions}"
                     if no_show_players:
-                        names = ", ".join(p["nickname"] for p in no_show_players)
+                        names = ", ".join(esc(p["nickname"]) for p in no_show_players)
                         text += f"\n\n❌ Не подтвердили участие: {names}"
 
                     await bot.send_message(custom["chat_id"], text, parse_mode="HTML")
                     finish_custom(custom["id"])
-            except (TelegramForbiddenError, TelegramBadRequest) as e:
+            except (TelegramForbiddenError, TelegramNotFound) as e:
                 # Беседа недоступна навсегда (бота удалили, чат удалён и т.п.) —
                 # смысла повторять попытки каждые 30 секунд нет, отменяем кастомку
                 print(f"[scheduler_loop] Кастомка {custom['id']}: беседа недоступна ({e}), отменяю кастомку.")
