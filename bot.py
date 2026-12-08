@@ -24,6 +24,8 @@ import re
 import sqlite3
 from datetime import datetime, timedelta
 from html import escape
+from pathlib import Path
+from aiogram.types import FSInputFile
 from typing import ClassVar
 from zoneinfo import ZoneInfo
 
@@ -1501,9 +1503,26 @@ def article_table(rows, headers=()) -> str:
     return "<table>" + heading + "".join(row(values, "td") for values in rows) + "</table>"
 
 
+COVER_DIR = Path(__file__).resolve().parent / "assets"
+COVERS = {"PROFILE_COVER_URL": "profile", "CUSTOM_COVER_URL": "custom"}
+
+
 def article_cover(variable: str) -> str:
+    name = COVERS[variable]
+    if (COVER_DIR / f"{name}.png").is_file():
+        return f'<img src="tg://photo?id={name}"/>'
     url = os.environ.get(variable, "").strip()
     return f'<img src="{esc(url)}"/>' if url.startswith("https://") else ""
+
+
+def article_payload(article, keyboard):
+    html = article_keyboard(article, keyboard)
+    media = []
+    for name in COVERS.values():
+        if f'<img src="tg://photo?id={name}"/>' in article:
+            photo = FSInputFile(COVER_DIR / f"{name}.png")
+            media.append({"id": name, "media": {"type": "photo", "media": photo}})
+    return {"html": html, "media": media} if media else {"html": html}
 
 
 def article_keyboard(article, keyboard):
@@ -1529,7 +1548,7 @@ async def send_article(chat_id, article, fallback, keyboard=None, *, source=None
         if source.is_topic_message:
             options["message_thread_id"] = source.message_thread_id
     try:
-        return await bot(SendArticle(rich_message={"html": article_keyboard(article, keyboard)}, **options))
+        return await bot(SendArticle(rich_message=article_payload(article, keyboard), **options))
     except (TelegramBadRequest, TelegramNotFound):
         if source is not None:
             return await source.reply(fallback, parse_mode="HTML", reply_markup=keyboard)
@@ -1540,7 +1559,7 @@ async def edit_article(message, article, fallback, keyboard=None):
     try:
         await bot(EditArticle(
             chat_id=message.chat.id, message_id=message.message_id,
-            rich_message={"html": article_keyboard(article, keyboard)},
+            rich_message=article_payload(article, keyboard),
         ))
     except TelegramBadRequest as error:
         if "message is not modified" not in str(error).lower():
