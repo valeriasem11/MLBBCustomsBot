@@ -1571,27 +1571,29 @@ async def show_profile(message, user):
     stats = get_player_stats(None if private else message.chat.id, user["user_id"])
     decided = stats["wins"] + stats["losses"]
     winrate = f"{100 * stats['wins'] / decided:.1f}%".replace(".", ",") if decided else "—"
-    fields = [
-        ("Игровой ник", user["nickname"]), ("Игровой ID", user["game_id"]),
-        ("Ранг", user["rank"]), ("Основная роль", user["role1"]),
-        ("Дополнительная роль", user["role2"]),
-    ]
+    identity = [("🎮 Игровой ник", user["nickname"]), ("🆔 Игровой ID", user["game_id"]),
+                ("🏅 Ранг", user["rank"])]
+    roles = [("🎯 Основная роль", user["role1"]), ("🔄 Дополнительная роль", user["role2"])]
     numbers = [
-        ("Кастомок сыграно", stats["games"]),
-        ("Победы / поражения", f"{stats['wins']} / {stats['losses']}"),
-        ("Винрейт", winrate), ("MVP", stats["mvps"]),
+        ("🕹️ Кастомок сыграно", stats["games"]),
+        ("⚔️ Победы / поражения", f"{stats['wins']} / {stats['losses']}"),
+        ("📈 Винрейт", winrate), ("🌟 MVP", stats["mvps"]),
     ]
     scope = "По всем беседам" if private else "В этой беседе"
     article = (
         "<h1>👤 Профиль игрока</h1>"
         + article_cover("PROFILE_COVER_URL")
-        + article_table(fields)
-        + f"<h2>Игровая статистика</h2><p>{scope}</p>"
+        + article_table(identity)
+        + "<h2>Игровые роли</h2>" + article_table(roles)
+        + f"<h2>📊 Игровая статистика</h2><p>{scope}</p>"
         + article_table(numbers)
     )
-    fallback = "👤 <b>Профиль игрока</b>\n\n" + profile_text(user)
-    fallback += f"\n\n<b>Игровая статистика</b> · {scope}\n"
-    fallback += "\n".join(f"{label} — {esc(value)}" for label, value in numbers)
+    blocks = []
+    for heading, rows in (("👤 Профиль игрока", identity), ("Игровые роли", roles),
+                          (f"📊 Игровая статистика · {scope}", numbers)):
+        lines = [f"<b>{heading}</b>"] + [f"{label} — {esc(value)}" for label, value in rows]
+        blocks.append("\n".join(lines))
+    fallback = "\n\n".join(blocks)
     await send_article(message.chat.id, article, fallback, edit_profile_button(), source=message)
 
 
